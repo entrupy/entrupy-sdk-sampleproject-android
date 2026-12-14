@@ -34,7 +34,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
@@ -50,6 +49,7 @@ import com.entrupy.sample.ui.theme.Background
 import com.entrupy.sample.ui.theme.Border
 import com.entrupy.sample.ui.theme.TextSecondary
 import com.entrupy.sdk.app.EntrupyApp
+import com.entrupy.sdk.listeners.FlagViewCallback
 import com.entrupy.sdk.listeners.SetFlagCallback
 import com.entrupy.sdk.model.EntrupyCaptureResult
 import com.entrupy.sdk.model.EntrupyFlagId
@@ -65,7 +65,8 @@ private const val TAG = "EntrupySampleApp"
  *
  * Tap a row to open its result in the SDK. A row also offers Retake when the item has an open
  * retake request, Market Edge when the item supports it, and Flag Result or Clear Flag when the
- * result can be flagged. The flag UI is custom, built on `getFlagDetails` and `setFlag`.
+ * result can be flagged. As in the iOS sample, Flag Result opens the SDK's flag view with
+ * `displayFlagViewForItem`, and Clear Flag calls `setFlag`.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -121,17 +122,10 @@ fun ResultsScreen(modifier: Modifier = Modifier) {
 private fun HistoryList(entrupyApp: EntrupyApp, history: AuthenticationHistory) {
     val listState = rememberLazyListState()
     val context = LocalContext.current
-    var flaggingId by rememberSaveable { mutableStateOf<String?>(null) }
+    // The row whose flag view is loading or whose flag is clearing, like the iOS sample's loader.
+    var flagLoadingId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(listState) {
         listState.nextPageWanted(history).collect { history.loadNextPage() }
-    }
-    flaggingId?.let { entrupyId ->
-        FlagDialog(
-            entrupyApp = entrupyApp,
-            entrupyId = entrupyId,
-            onDismiss = { flaggingId = null },
-            onFlagChanged = history::reload,
-        )
     }
     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
         itemsIndexed(history.items, key = { _, item -> item.entrupyId }) { index, item ->
@@ -142,11 +136,14 @@ private fun HistoryList(entrupyApp: EntrupyApp, history: AuthenticationHistory) 
                 onMarketEdge = {
                     entrupyApp.openSafely("Market Edge") { displayMarketEdgeView(item.entrupyId) }
                 },
+                isFlagLoading = flagLoadingId == item.entrupyId,
                 onFlag = {
+                    flagLoadingId = item.entrupyId
+                    val onDone = { flagLoadingId = null }
                     if (item.status?.flag?.isFlagged == true) {
-                        entrupyApp.clearFlag(context, item.entrupyId, onCleared = history::reload)
+                        entrupyApp.clearFlag(context, item.entrupyId, onDone, onCleared = history::reload)
                     } else {
-                        flaggingId = item.entrupyId
+                        entrupyApp.openFlagView(context, item.entrupyId, onDone, onFlagged = history::reload)
                     }
                 },
             )
@@ -174,6 +171,7 @@ private fun AuthenticationRow(
     onOpen: () -> Unit,
     onRetake: () -> Unit,
     onMarketEdge: () -> Unit,
+    isFlagLoading: Boolean,
     onFlag: () -> Unit,
 ) {
     Row(
@@ -204,8 +202,12 @@ private fun AuthenticationRow(
             TextButton(onClick = onMarketEdge) { Text("Market Edge", color = AccentGold) }
         }
         item.status?.flag?.takeIf { it.isFlaggable }?.let { flag ->
-            TextButton(onClick = onFlag) {
-                Text(if (flag.isFlagged) "Clear Flag" else "Flag Result", color = AccentGold)
+            if (isFlagLoading) {
+                CircularProgressIndicator(color = AccentGold, modifier = Modifier.padding(12.dp).size(20.dp))
+            } else {
+                TextButton(onClick = onFlag) {
+                    Text(if (flag.isFlagged) "Clear Flag" else "Flag Result", color = AccentGold)
+                }
             }
         }
         Spacer(Modifier.width(4.dp))
@@ -262,14 +264,56 @@ private fun EntrupyApp.openSafely(screen: String, open: EntrupyApp.() -> Unit) {
     runCatching { open() }.onFailure { Log.e(TAG, "Could not open $screen", it) }
 }
 
+/**
+ * Opens the SDK's flag view, like the iOS sample. The SDK loads the item, shows its reasons and
+ * sends the flag; an item with no reasons is flagged without the dialog. [onDone] runs once the
+ * view is on screen or the request ended, so the row stops loading.
+ */
+private fun EntrupyApp.openFlagView(
+    context: Context,
+    entrupyId: String,
+    onDone: () -> Unit,
+    onFlagged: () -> Unit,
+) {
+    runCatching {
+            displayFlagViewForItem(
+                entrupyId = entrupyId,
+                callback =
+                    object : FlagViewCallback {
+                        override fun onFlagViewDisplayed(entrupyId: String) = onDone()
+
+                        override fun onFlagSubmitted(entrupyId: String) {
+                            onDone()
+                            onFlagged()
+                        }
+
+                        override fun onFlagViewCancelled(entrupyId: String) = onDone()
+
+                        // Also called when a flag fails while the dialog stays open to retry.
+                        override fun onFlagViewError(entrupyId: String, errorCode: Int, description: String) {
+                            onDone()
+                            Toast.makeText(context, "$description ($errorCode)", Toast.LENGTH_LONG).show()
+                        }
+                    },
+            )
+        }
+        .onFailure {
+            onDone()
+            Log.e(TAG, "Could not open the flag view", it)
+        }
+}
+
 /** Clears the flag right away, like the iOS sample. Clearing needs no reason. */
-private fun EntrupyApp.clearFlag(context: Context, entrupyId: String, onCleared: () -> Unit) {
+private fun EntrupyApp.clearFlag(context: Context, entrupyId: String, onDone: () -> Unit, onCleared: () -> Unit) {
     setFlag(
         flag = false,
         entrupyId = entrupyId,
         callback =
             object : SetFlagCallback {
-                override fun onFlagSet(entrupyId: String, flag: Boolean) = onCleared()
+                override fun onFlagSet(entrupyId: String, flag: Boolean) {
+                    onDone()
+                    onCleared()
+                }
 
                 override fun onSetFlagError(
                     entrupyId: String,
@@ -277,6 +321,7 @@ private fun EntrupyApp.clearFlag(context: Context, entrupyId: String, onCleared:
                     errorCode: Int,
                     description: String,
                 ) {
+                    onDone()
                     Toast.makeText(context, "$description ($errorCode)", Toast.LENGTH_LONG).show()
                 }
             },
