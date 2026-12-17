@@ -1,6 +1,8 @@
 package com.entrupy.sample.ui.screens
 
+import android.content.Context
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -30,10 +32,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -43,6 +50,8 @@ import com.entrupy.sample.ui.theme.Background
 import com.entrupy.sample.ui.theme.Border
 import com.entrupy.sample.ui.theme.TextSecondary
 import com.entrupy.sdk.app.EntrupyApp
+import com.entrupy.sdk.listeners.FlagViewCallback
+import com.entrupy.sdk.listeners.SetFlagCallback
 import com.entrupy.sdk.model.EntrupyCaptureResult
 import com.entrupy.sdk.model.EntrupyFlagId
 import kotlinx.coroutines.flow.Flow
@@ -56,7 +65,9 @@ private const val TAG = "EntrupySampleApp"
  * The user's past authentications, like the Results tab of the iOS sample.
  *
  * Tap a row to open its result in the SDK. A row also offers Retake when the item has an open
- * retake request, and Market Edge when the item supports it.
+ * retake request, Market Edge when the item supports it, and Flag Result or Clear Flag when the
+ * result can be flagged. As in the iOS sample, Flag Result opens the SDK's flag view with
+ * `displayFlagViewForItem`, and Clear Flag calls `setFlag`.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,9 +122,11 @@ fun ResultsScreen(modifier: Modifier = Modifier) {
 @Composable
 private fun HistoryList(entrupyApp: EntrupyApp, history: AuthenticationHistory) {
     val listState = rememberLazyListState()
+    val appContext = LocalContext.current.applicationContext
     LaunchedEffect(listState) {
         listState.nextPageWanted(history).collect { history.loadNextPage() }
     }
+    LaunchedEffect(FlagRequests.changes) { if (FlagRequests.changes > 0) history.reload() }
     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
         itemsIndexed(history.items, key = { _, item -> item.entrupyId }) { index, item ->
             AuthenticationRow(
@@ -122,6 +135,15 @@ private fun HistoryList(entrupyApp: EntrupyApp, history: AuthenticationHistory) 
                 onRetake = { entrupyApp.openSafely("retake") { startRetakeCapture(item.entrupyId) } },
                 onMarketEdge = {
                     entrupyApp.openSafely("Market Edge") { displayMarketEdgeView(item.entrupyId) }
+                },
+                isFlagLoading = FlagRequests.loadingId == item.entrupyId,
+                onFlag = {
+                    FlagRequests.loadingId = item.entrupyId
+                    if (item.status?.flag?.isFlagged == true) {
+                        entrupyApp.clearFlag(appContext, item.entrupyId)
+                    } else {
+                        entrupyApp.openFlagView(appContext, item.entrupyId)
+                    }
                 },
             )
             if (index < history.items.lastIndex) HorizontalDivider(color = Border)
@@ -148,6 +170,8 @@ private fun AuthenticationRow(
     onOpen: () -> Unit,
     onRetake: () -> Unit,
     onMarketEdge: () -> Unit,
+    isFlagLoading: Boolean,
+    onFlag: () -> Unit,
 ) {
     Row(
         modifier =
@@ -175,6 +199,15 @@ private fun AuthenticationRow(
         }
         if (item.moreDetails?.catalogInsights?.supported == true) {
             TextButton(onClick = onMarketEdge) { Text("Market Edge", color = AccentGold) }
+        }
+        item.status?.flag?.takeIf { it.isFlaggable }?.let { flag ->
+            if (isFlagLoading) {
+                CircularProgressIndicator(color = AccentGold, modifier = Modifier.padding(12.dp).size(20.dp))
+            } else {
+                TextButton(onClick = onFlag) {
+                    Text(if (flag.isFlagged) "Clear Flag" else "Flag Result", color = AccentGold)
+                }
+            }
         }
         Spacer(Modifier.width(4.dp))
         Icon(
@@ -228,6 +261,92 @@ private fun ErrorMessage(text: String, onRetry: () -> Unit) {
 /** The SDK throws if it was not initialized, so a tap never crashes the sample. */
 private fun EntrupyApp.openSafely(screen: String, open: EntrupyApp.() -> Unit) {
     runCatching { open() }.onFailure { Log.e(TAG, "Could not open $screen", it) }
+}
+
+/**
+ * The flag request in flight. The SDK holds a callback until the request ends, which can be after
+ * a rotation recreated this screen, so callbacks report here rather than to one screen's state.
+ */
+private object FlagRequests {
+    /** The row whose flag view is loading or whose flag is clearing, like the iOS sample's loader. */
+    var loadingId by mutableStateOf<String?>(null)
+
+    /** Counts the flags set or cleared, so the list on screen reloads after each. */
+    var changes by mutableIntStateOf(0)
+
+    fun done() {
+        loadingId = null
+    }
+
+    fun changed() {
+        done()
+        changes++
+    }
+}
+
+/**
+ * Opens the SDK's flag view, like the iOS sample. The SDK loads the item, shows its reasons and
+ * sends the flag; an item with no reasons is flagged without the dialog. Takes the application
+ * context, as the callback can outlive the screen that opened the view.
+ */
+private fun EntrupyApp.openFlagView(appContext: Context, entrupyId: String) {
+    runCatching {
+            displayFlagViewForItem(
+                entrupyId = entrupyId,
+                callback =
+                    object : FlagViewCallback {
+                        private var isDisplayed = false
+
+                        override fun onFlagViewDisplayed(entrupyId: String) {
+                            isDisplayed = true
+                            FlagRequests.done()
+                        }
+
+                        override fun onFlagSubmitted(entrupyId: String) = FlagRequests.changed()
+
+                        override fun onFlagViewCancelled(entrupyId: String) = FlagRequests.done()
+
+                        override fun onFlagViewError(
+                            entrupyId: String,
+                            errorCode: Int,
+                            description: String,
+                            localizedDescription: String,
+                        ) {
+                            Log.w(TAG, "Flag view error for $entrupyId ($errorCode): $description")
+                            // Once displayed, a failed flag is shown in the dialog, which stays open.
+                            if (isDisplayed) return
+                            FlagRequests.done()
+                            Toast.makeText(appContext, localizedDescription, Toast.LENGTH_LONG).show()
+                        }
+                    },
+            )
+        }
+        .onFailure {
+            FlagRequests.done()
+            Log.e(TAG, "Could not open the flag view", it)
+        }
+}
+
+/** Clears the flag right away, like the iOS sample. Clearing needs no reason. */
+private fun EntrupyApp.clearFlag(appContext: Context, entrupyId: String) {
+    setFlag(
+        flag = false,
+        entrupyId = entrupyId,
+        callback =
+            object : SetFlagCallback {
+                override fun onFlagSet(entrupyId: String, flag: Boolean) = FlagRequests.changed()
+
+                override fun onSetFlagError(
+                    entrupyId: String,
+                    flag: Boolean,
+                    errorCode: Int,
+                    description: String,
+                ) {
+                    FlagRequests.done()
+                    Toast.makeText(appContext, "$description ($errorCode)", Toast.LENGTH_LONG).show()
+                }
+            },
+    )
 }
 
 /**
