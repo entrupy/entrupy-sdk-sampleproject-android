@@ -50,9 +50,13 @@ import com.entrupy.sample.ui.theme.Background
 import com.entrupy.sample.ui.theme.Border
 import com.entrupy.sample.ui.theme.TextSecondary
 import com.entrupy.sdk.app.EntrupyApp
+import com.entrupy.sdk.features.marketedge.model.MarketEdgeViewConfiguration
+import com.entrupy.sdk.listeners.DetailViewCallback
 import com.entrupy.sdk.listeners.FlagViewCallback
+import com.entrupy.sdk.listeners.MarketEdgeViewCallback
 import com.entrupy.sdk.listeners.SetFlagCallback
 import com.entrupy.sdk.model.EntrupyCaptureResult
+import com.entrupy.sdk.model.EntrupyDetailViewConfiguration
 import com.entrupy.sdk.model.EntrupyFlagId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -131,11 +135,9 @@ private fun HistoryList(entrupyApp: EntrupyApp, history: AuthenticationHistory) 
         itemsIndexed(history.items, key = { _, item -> item.entrupyId }) { index, item ->
             AuthenticationRow(
                 item = item,
-                onOpen = { entrupyApp.openSafely("detail") { displayDetailViewForItem(item.entrupyId) } },
+                onOpen = { entrupyApp.openDetailView(appContext, item.entrupyId) },
                 onRetake = { entrupyApp.openSafely("retake") { startRetakeCapture(item.entrupyId) } },
-                onMarketEdge = {
-                    entrupyApp.openSafely("Market Edge") { displayMarketEdgeView(item.entrupyId) }
-                },
+                onMarketEdge = { entrupyApp.openMarketEdgeView(appContext, item.entrupyId) },
                 isFlagLoading = FlagRequests.loadingId == item.entrupyId,
                 onFlag = {
                     FlagRequests.loadingId = item.entrupyId
@@ -261,6 +263,77 @@ private fun ErrorMessage(text: String, onRetry: () -> Unit) {
 /** The SDK throws if it was not initialized, so a tap never crashes the sample. */
 private fun EntrupyApp.openSafely(screen: String, open: EntrupyApp.() -> Unit) {
     runCatching { open() }.onFailure { Log.e(TAG, "Could not open $screen", it) }
+}
+
+/**
+ * Opens the item's result in the SDK, like the iOS sample. Every part of the screen is on here;
+ * turn one off in [EntrupyDetailViewConfiguration] to leave it out. Takes the application context,
+ * as the callback can outlive the screen that opened the view.
+ */
+private fun EntrupyApp.openDetailView(appContext: Context, entrupyId: String) {
+    val configuration =
+        EntrupyDetailViewConfiguration(
+            displayTimeline = true,
+            displayUploadedImages = true,
+            enableFlagging = true,
+            enableItemDetailEdit = true,
+        )
+    openSafely("detail") {
+        displayDetailViewForItem(
+            entrupyId = entrupyId,
+            configuration = configuration,
+            callback =
+                object : DetailViewCallback {
+                    override fun onDetailViewDisplayed(entrupyId: String) {
+                        Log.d(TAG, "Detail view displayed for $entrupyId")
+                    }
+
+                    override fun onDetailViewDismissed(entrupyId: String) {
+                        Log.d(TAG, "Detail view dismissed for $entrupyId")
+                    }
+
+                    override fun onDetailViewError(
+                        entrupyId: String,
+                        errorCode: Int,
+                        description: String,
+                        localizedDescription: String,
+                    ) {
+                        Log.w(TAG, "Detail view error for $entrupyId ($errorCode): $description")
+                        Toast.makeText(appContext, localizedDescription, Toast.LENGTH_LONG).show()
+                    }
+                },
+        )
+    }
+}
+
+/** Opens the item's Market Edge in the SDK with every section, like the iOS sample. */
+private fun EntrupyApp.openMarketEdgeView(appContext: Context, entrupyId: String) {
+    openSafely("Market Edge") {
+        displayMarketEdgeView(
+            entrupyId = entrupyId,
+            configuration = MarketEdgeViewConfiguration(),
+            callback =
+                object : MarketEdgeViewCallback {
+                    override fun onMarketEdgeViewDisplayed(entrupyId: String) {
+                        Log.d(TAG, "Market Edge view displayed for $entrupyId")
+                    }
+
+                    override fun onMarketEdgeViewDismissed(entrupyId: String) {
+                        Log.d(TAG, "Market Edge view dismissed for $entrupyId")
+                    }
+
+                    override fun onMarketEdgeViewError(
+                        entrupyId: String,
+                        errorCode: Int,
+                        description: String,
+                        localizedDescription: String,
+                    ) {
+                        Log.w(TAG, "Market Edge view error for $entrupyId ($errorCode): $description")
+                        Toast.makeText(appContext, localizedDescription, Toast.LENGTH_LONG).show()
+                    }
+                },
+        )
+    }
 }
 
 /**
